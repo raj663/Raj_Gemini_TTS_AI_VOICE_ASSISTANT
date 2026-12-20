@@ -1,13 +1,15 @@
 #include <Arduino.h>
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
 #include <WebServer.h>
 #include <Preferences.h>
-#include <WebSocketsClient.h>
 #include <ArduinoJson.h>
 #include <U8g2lib.h>
 #include <driver/i2s.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
+#include <math.h>
 #include "soc/soc.h"
 #include "soc/rtc_cntl_reg.h"
 
@@ -22,62 +24,83 @@
 #define OLED_SDA        4    // SH1106 1.3" SDA
 #define OLED_SCL        15   // SH1106 1.3" SCL
 
-const int PIN_LED_STATUS = 18; // Strictly controlled by server {"led":"ON"/"OFF"}
-const int PIN_LED_BLUE   = 2;  // Wi-Fi connected 2s heartbeat blink
+const int PIN_LED_STATUS = 18; // Active during Gemini + TTS turn
+const int PIN_LED_BLUE   = 2;  // Wi-Fi heartbeat
+const int PIN_BTN_PTT    = 0;  // BOOT button: tap/short = concise, >=1.2s hold = detailed
 
-// --- SERVER CONFIG (Update with your always-on WS/WSS endpoint) ---
-const char* SERVER_HOST = "raj-gemini-tts-ai-voice-assistant.onrender.com";
-const uint16_t SERVER_PORT = 443;
-const char* SERVER_PATH = "/ws";
-const bool USE_WSS = true;
+// --- BACKEND RELAY CONFIG (Gemini + Cloud TTS live behind handshake) ---
+const char* API_BASE_URL  = "https://raj-gemini-tts-ai-voice-assistant.onrender.com";
+const char* DEVICE_SECRET = "PASTE_YOUR_HEX_SECRET_HERE";
 
-
-#define SAMPLE_RATE 24000
-#define MIC_BUF_SAMPLES 512
+// --- AUDIO & TOKEN-SAVING CONFIG ---
+#define SAMPLE_RATE        16000
+#define PCM_CAP_BYTES      49152 // ~1.5s mono 16-bit safe heap buffer
+#define SILENCE_RMS_MIN    220   // Skip API call on silence
+#define LONG_HOLD_MS       1200  // Hold >= 1.2s for long/detailed answer
+#define TURN_COOLDOWN_MS   1500
+#define HANDSHAKE_RETRY_MS 10000
 
 U8G2_SH1106_128X64_NONAME_F_SW_I2C oled(U8G2_R0, OLED_SCL, OLED_SDA, U8X8_PIN_NONE);
 WebServer server(80);
 Preferences prefs;
-WebSocketsClient webSocket;
 
-enum OledMode {
-  OLED_MODE_BOOT,
-  OLED_MODE_AP,
-  OLED_MODE_CONNECTING,
-  OLED_MODE_STANDBY,
-  OLED_MODE_LISTENING,
-  OLED_MODE_SPEAKING,
-  OLED_MODE_NO_TOKENS
+enum UiMode {
+  UI_BOOT,
+  UI_AP,
+  UI_HANDSHAKE,
+  UI_READY,
+  UI_LISTENING,
+  UI_THINKING,
+  UI_SPEAKING,
+  UI_SKIPPED,
+  UI_RETRY
 };
-volatile OledMode currentOledMode = OLED_MODE_BOOT;
+volatile UiMode uiMode = UI_BOOT;
 
-bool isServerConnected = false;
-bool isMicEnabled = false;
-bool led18CommandOn = false;
-volatile bool isAudioPlaying = false;
-unsigned long lastAudioTime = 0;
-unsigned long lastOledTime = 0;
-uint8_t oledFrame = 0;
-
-// --- WS RETRY & TOKEN-DRAIN GUARD ---
-uint8_t wsShortFailCount = 0;
-const uint8_t WS_MAX_SHORT_FAILS = 3;
-unsigned long wsSessionStart = 0;
-unsigned long wsCooldownUntil = 0;
-unsigned long lastWsAttempt = 0;
-bool wsRetryPaused = false;
-bool wsStarted = false;
+String sessionToken = "";
+bool handshakeOk = false;
+unsigned long lastOledMs = 0;
+unsigned long lastHsMs = 0;
+unsigned long lastTurnMs = 0;
+uint8_t frameIdx = 0;
 
 typedef struct {
   size_t len;
   uint8_t data[1024];
-} AudioPacket;
-QueueHandle_t audioQueue = nullptr;
+} AudioChunk;
+QueueHandle_t spkQueue = nullptr;
 
-void drawCuteFace(bool blink, bool happy, bool mouthOpen) {
+static const char B64[] =
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+String b64Encode(const uint8_t* data, size_t len) {
+  String out;
+  out.reserve(((len + 2) / 3) * 4);
+  for (size_t i = 0; i < len; i += 3) {
+    uint32_t v = ((uint32_t)data[i]) << 16;
+    if (i + 1 < len) v |= ((uint32_t)data[i + 1]) << 8;
+    if (i + 2 < len) v |= ((uint32_t)data[i + 2]);
+    out += B64[(v >> 18) & 0x3F];
+    out += B64[(v >> 12) & 0x3F];
+    out += (i + 1 < len) ? B64[(v >> 6) & 0x3F] : '=';
+    out += (i + 2 < len) ? B64[v & 0x3F] : '=';
+  }
+  return out;
+}
+
+uint32_t calcRms(const int16_t* samples, size_t count) {
+  if (!samples || count == 0) return 0;
+  uint64_t sumSq = 0;
+  for (size_t i = 0; i < count; i++) {
+    int32_t s = samples[i];
+    sumSq += (uint64_t)(s * s);
+  }
+  return (uint32_t)sqrt((double)sumSq / (double)count);
+}
+
+void drawFace(bool blink, bool mouthOpen) {
   oled.drawDisc(22, 34, 3);
   oled.drawDisc(106, 34, 3);
-
   if (blink) {
     oled.drawLine(32, 26, 46, 26);
     oled.drawLine(82, 26, 96, 26);
@@ -89,67 +112,28 @@ void drawCuteFace(bool blink, bool happy, bool mouthOpen) {
     oled.drawDisc(91, 24, 2);
     oled.setDrawColor(1);
   }
-
-  if (mouthOpen) {
-    oled.drawDisc(64, 42, 6);
-    oled.setDrawColor(0);
-    oled.drawDisc(64, 40, 4);
-    oled.setDrawColor(1);
-  } else if (happy) {
-    oled.drawCircle(64, 37, 7, U8G2_DRAW_LOWER_RIGHT | U8G2_DRAW_LOWER_LEFT);
-  } else {
-    oled.drawLine(59, 41, 69, 41);
-  }
+  if (mouthOpen) oled.drawDisc(64, 43, 5);
+  else oled.drawLine(58, 42, 70, 42);
 }
 
-void updateOledAnimation() {
-  if (millis() - lastOledTime < 140) return;
-  lastOledTime = millis();
-  oledFrame++;
+void updateOled() {
+  if (millis() - lastOledMs < 140) return;
+  lastOledMs = millis();
+  frameIdx++;
 
   oled.clearBuffer();
   oled.setFont(u8g2_font_6x10_tf);
-
-  switch (currentOledMode) {
-    case OLED_MODE_BOOT:
-      drawCuteFace((oledFrame % 20) == 0, true, false);
-      oled.drawStr(28, 62, "KARVI AI");
-      break;
-    case OLED_MODE_AP:
-      drawCuteFace((oledFrame % 16) == 0, true, false);
-      oled.drawStr(14, 10, "AP: 192.168.4.1");
-      oled.drawStr(10, 62, "ElectroPair_Karvi");
-      break;
-    case OLED_MODE_CONNECTING:
-      drawCuteFace(false, false, false);
-      oled.drawStr(24, 10, "CONNECTING");
-      break;
-    case OLED_MODE_LISTENING:
-      drawCuteFace((oledFrame % 24) == 0, true, false);
-      oled.drawCircle(16, 26, 3 + (oledFrame % 4));
-      oled.drawCircle(112, 26, 3 + (oledFrame % 4));
-      oled.drawStr(32, 62, "LISTENING");
-      break;
-    case OLED_MODE_SPEAKING:
-      drawCuteFace((oledFrame % 22) == 0, true, (oledFrame % 2) == 0);
-      for (int i = 0; i < 6; i++) {
-        int h = 3 + ((oledFrame * 4 + i * 5) % 9);
-        oled.drawBox(18 + i * 16, 56 - h, 8, h);
-      }
-      oled.drawStr(36, 10, "SPEAKING");
-      break;
-    case OLED_MODE_NO_TOKENS:
-      oled.drawLine(32, 22, 46, 32);
-      oled.drawLine(46, 22, 32, 32);
-      oled.drawLine(82, 22, 96, 32);
-      oled.drawLine(96, 22, 82, 32);
-      oled.drawStr(28, 48, "NO TOKENS");
-      break;
-    case OLED_MODE_STANDBY:
-    default:
-      drawCuteFace((oledFrame % 18) == 0, true, false);
-      oled.drawStr(42, 62, "READY");
-      break;
+  switch (uiMode) {
+    case UI_BOOT:      drawFace((frameIdx % 20) == 0, false); oled.drawStr(24, 62, "GEMINI TTS"); break;
+    case UI_AP:        drawFace(false, false); oled.drawStr(12, 10, "AP: 192.168.4.1"); oled.drawStr(12, 62, "Setup_Gemini_AI"); break;
+    case UI_HANDSHAKE: drawFace(false, false); oled.drawStr(22, 10, "HANDSHAKE"); break;
+    case UI_LISTENING: drawFace(false, false); oled.drawStr(30, 62, "LISTENING"); break;
+    case UI_THINKING:  drawFace((frameIdx % 8) == 0, false); oled.drawStr(32, 62, "THINKING"); break;
+    case UI_SPEAKING:  drawFace(false, (frameIdx % 2) == 0); oled.drawStr(34, 62, "SPEAKING"); break;
+    case UI_SKIPPED:   drawFace(false, false); oled.drawStr(26, 62, "SILENT SKIP"); break;
+    case UI_RETRY:     drawFace(true, false); oled.drawStr(28, 62, "RETRY..."); break;
+    case UI_READY:
+    default:           drawFace((frameIdx % 22) == 0, false); oled.drawStr(42, 62, "READY"); break;
   }
   oled.sendBuffer();
 }
@@ -178,106 +162,182 @@ void initI2S() {
   i2s_set_pin(I2S_NUM_0, &pins);
 }
 
-void audioPlaybackTask(void* pvParameters) {
-  AudioPacket pkt;
+void speakerTask(void* pv) {
+  (void)pv;
+  AudioChunk ch;
   for (;;) {
-    if (audioQueue != nullptr && xQueueReceive(audioQueue, &pkt, pdMS_TO_TICKS(50))) {
-      isAudioPlaying = true;
-      currentOledMode = OLED_MODE_SPEAKING;
-      lastAudioTime = millis();
+    if (spkQueue && xQueueReceive(spkQueue, &ch, pdMS_TO_TICKS(50))) {
+      uiMode = UI_SPEAKING;
       size_t written = 0;
-      i2s_write(I2S_NUM_0, pkt.data, pkt.len, &written, portMAX_DELAY);
-      lastAudioTime = millis();
-    } else if (audioQueue == nullptr || uxQueueMessagesWaiting(audioQueue) == 0) {
-      isAudioPlaying = false;
+      i2s_write(I2S_NUM_0, ch.data, ch.len, &written, portMAX_DELAY);
+    } else if (spkQueue && uxQueueMessagesWaiting(spkQueue) == 0 && uiMode == UI_SPEAKING) {
+      uiMode = handshakeOk ? UI_READY : UI_HANDSHAKE;
     }
   }
 }
 
-void onWsEvent(WStype_t type, uint8_t* payload, size_t length) {
-  switch (type) {
-    case WStype_CONNECTED:
-      isServerConnected = true;
-      isMicEnabled = true;
-      wsSessionStart = millis();
-      currentOledMode = OLED_MODE_LISTENING;
-      Serial.println("[WS] Connected");
-      break;
+bool doHandshake() {
+  if (WiFi.status() != WL_CONNECTED) return false;
+  uiMode = UI_HANDSHAKE;
+  updateOled();
 
-    case WStype_DISCONNECTED: {
-      unsigned long dur = (wsSessionStart > 0) ? (millis() - wsSessionStart) : 0;
-      wsSessionStart = 0;
-      isServerConnected = false;
-      isMicEnabled = false;
-      wsStarted = false;
-      led18CommandOn = false;
-      digitalWrite(PIN_LED_STATUS, LOW);
-      if (audioQueue != nullptr) xQueueReset(audioQueue);
+  WiFiClientSecure client;
+  client.setInsecure();
 
-      if (wsRetryPaused) {
-        currentOledMode = OLED_MODE_NO_TOKENS;
-        break;
-      }
-      if (dur >= 12000) {
-        wsShortFailCount = 0;
-        wsCooldownUntil = millis() + 5000;
-        currentOledMode = OLED_MODE_STANDBY;
-      } else {
-        wsShortFailCount++;
-        if (wsShortFailCount >= WS_MAX_SHORT_FAILS) {
-          wsRetryPaused = true;
-          wsCooldownUntil = millis() + 120000;
-          webSocket.disconnect();
-          currentOledMode = OLED_MODE_NO_TOKENS;
-          Serial.println("[WS_GUARD] Retry paused to prevent loop");
-        } else {
-          wsCooldownUntil = millis() + (15000UL * wsShortFailCount);
-          currentOledMode = OLED_MODE_STANDBY;
-        }
-      }
-      break;
-    }
-
-    case WStype_TEXT: {
-      JsonDocument doc;
-      if (!deserializeJson(doc, payload, length)) {
-        const char* ledCmd = doc["led"] | "";
-        if (strcmp(ledCmd, "ON") == 0)  led18CommandOn = true;
-        if (strcmp(ledCmd, "OFF") == 0) led18CommandOn = false;
-
-        const char* mode = doc["mode"] | "";
-        if (strcmp(mode, "SPEAKING") == 0)  currentOledMode = OLED_MODE_SPEAKING;
-        if (strcmp(mode, "LISTENING") == 0) currentOledMode = OLED_MODE_LISTENING;
-        if (strcmp(mode, "STANDBY") == 0)   currentOledMode = OLED_MODE_STANDBY;
-        if (strcmp(mode, "NO_TOKENS") == 0) {
-          currentOledMode = OLED_MODE_NO_TOKENS;
-          wsRetryPaused = true;
-          webSocket.disconnect();
-        }
-
-        const char* mic = doc["mic"] | "";
-        if (strcmp(mic, "MUTE") == 0)   isMicEnabled = false;
-        if (strcmp(mic, "UNMUTE") == 0) isMicEnabled = true;
-      }
-      break;
-    }
-
-    case WStype_BIN: {
-      if (audioQueue == nullptr) break;
-      size_t offset = 0;
-      while (offset < length) {
-        AudioPacket pkt;
-        pkt.len = (length - offset > 1024) ? 1024 : (length - offset);
-        memcpy(pkt.data, payload + offset, pkt.len);
-        xQueueSend(audioQueue, &pkt, pdMS_TO_TICKS(25));
-        offset += pkt.len;
-      }
-      break;
-    }
-
-    default:
-      break;
+  HTTPClient http;
+  if (!http.begin(client, String(API_BASE_URL) + "/api/handshake")) {
+    handshakeOk = false;
+    uiMode = UI_RETRY;
+    return false;
   }
+  http.addHeader("Content-Type", "application/json");
+  http.setTimeout(15000);
+
+  JsonDocument req;
+  req["device_id"] = WiFi.macAddress();
+  req["secret"] = DEVICE_SECRET;
+  String body;
+  serializeJson(req, body);
+
+  int code = http.POST(body);
+  if (code != 200) {
+    Serial.printf("[HS] HTTP %d\n", code);
+    http.end();
+    handshakeOk = false;
+    uiMode = UI_RETRY;
+    return false;
+  }
+
+  String resp = http.getString();
+  http.end();
+
+  JsonDocument doc;
+  if (deserializeJson(doc, resp) || !(doc["ok"] | false)) {
+    handshakeOk = false;
+    uiMode = UI_RETRY;
+    return false;
+  }
+
+  sessionToken = String((const char*)(doc["session_token"] | ""));
+  handshakeOk = sessionToken.length() > 0;
+  uiMode = handshakeOk ? UI_READY : UI_RETRY;
+  Serial.printf("[HS] OK=%d IP=%s\n", handshakeOk, WiFi.localIP().toString().c_str());
+  return handshakeOk;
+}
+
+void streamPcm(Stream* s, size_t totalLen) {
+  uint8_t buf[1024];
+  size_t rem = totalLen;
+  while (rem > 0) {
+    size_t want = rem > sizeof(buf) ? sizeof(buf) : rem;
+    int r = s->readBytes((char*)buf, want);
+    if (r <= 0) {
+      if (!s->connected()) break;
+      delay(5);
+      continue;
+    }
+    AudioChunk ch;
+    ch.len = (size_t)r;
+    memcpy(ch.data, buf, ch.len);
+    xQueueSend(spkQueue, &ch, portMAX_DELAY);
+    rem -= (size_t)r;
+    updateOled();
+  }
+}
+
+void sendVoiceTurn(const String& b64, bool longAnswer, int attempt = 0) {
+  WiFiClientSecure client;
+  client.setInsecure();
+
+  HTTPClient http;
+  if (!http.begin(client, String(API_BASE_URL) + "/api/voice-turn")) {
+    uiMode = UI_RETRY;
+    return;
+  }
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("Authorization", "Bearer " + sessionToken);
+  http.setTimeout(45000);
+
+  String payload = "{\"mime_type\":\"audio/pcm;rate=16000\",\"long_answer\":";
+  payload += (longAnswer ? "true" : "false");
+  payload += ",\"audio_b64\":\"";
+  payload += b64;
+  payload += "\"}";
+
+  int code = http.POST(payload);
+  if (code == 401 && attempt == 0) {
+    http.end();
+    handshakeOk = false;
+    if (doHandshake()) {
+      sendVoiceTurn(b64, longAnswer, 1);
+    }
+    return;
+  }
+  if (code != 200) {
+    Serial.printf("[TURN] HTTP %d\n", code);
+    http.end();
+    uiMode = UI_RETRY;
+    return;
+  }
+
+  int len = http.getSize();
+  if (len > 0) {
+    streamPcm(http.getStreamPtr(), (size_t)len);
+  }
+  http.end();
+  uiMode = UI_READY;
+}
+
+void runTurn() {
+  if (millis() - lastTurnMs < TURN_COOLDOWN_MS) return;
+  if (!handshakeOk && !doHandshake()) return;
+
+  uiMode = UI_LISTENING;
+  updateOled();
+
+  uint8_t* pcm = (uint8_t*)malloc(PCM_CAP_BYTES);
+  if (!pcm) {
+    uiMode = UI_RETRY;
+    return;
+  }
+
+  size_t total = 0;
+  unsigned long t0 = millis();
+  while (digitalRead(PIN_BTN_PTT) == LOW && total + 1024 <= PCM_CAP_BYTES && (millis() - t0 < 5000)) {
+    size_t br = 0;
+    i2s_read(I2S_NUM_0, pcm + total, 1024, &br, pdMS_TO_TICKS(50));
+    total += br;
+    updateOled();
+  }
+
+  bool longAnswer = (millis() - t0) >= LONG_HOLD_MS;
+
+  if (total < 1024) {
+    free(pcm);
+    uiMode = UI_READY;
+    return;
+  }
+
+  uint32_t rms = calcRms((const int16_t*)pcm, total / 2);
+  if (rms < SILENCE_RMS_MIN) {
+    free(pcm);
+    uiMode = UI_SKIPPED;
+    updateOled();
+    delay(450);
+    uiMode = UI_READY;
+    return;
+  }
+
+  String b64 = b64Encode(pcm, total);
+  free(pcm);
+
+  lastTurnMs = millis();
+  uiMode = UI_THINKING;
+  digitalWrite(PIN_LED_STATUS, HIGH);
+  updateOled();
+
+  sendVoiceTurn(b64, longAnswer, 0);
+  digitalWrite(PIN_LED_STATUS, LOW);
 }
 
 void setup() {
@@ -286,49 +346,48 @@ void setup() {
   Serial.begin(115200);
 
   pinMode(PIN_LED_STATUS, OUTPUT);
-  digitalWrite(PIN_LED_STATUS, LOW);
   pinMode(PIN_LED_BLUE, OUTPUT);
+  pinMode(PIN_BTN_PTT, INPUT_PULLUP);
+  digitalWrite(PIN_LED_STATUS, LOW);
   digitalWrite(PIN_LED_BLUE, LOW);
 
   oled.begin();
-  currentOledMode = OLED_MODE_BOOT;
-  updateOledAnimation();
+  uiMode = UI_BOOT;
+  updateOled();
 
   initI2S();
-  audioQueue = xQueueCreate(30, sizeof(AudioPacket));
-  xTaskCreatePinnedToCore(audioPlaybackTask, "AudioPlay", 4096, nullptr, 5, nullptr, 1);
+  spkQueue = xQueueCreate(32, sizeof(AudioChunk));
+  xTaskCreatePinnedToCore(speakerTask, "SpkTask", 4096, nullptr, 5, nullptr, 1);
 
-  prefs.begin("karvi", false);
+  prefs.begin("gemini_tts", false);
   String ssid = prefs.getString("ssid", "");
   String pass = prefs.getString("pass", "");
 
   if (ssid.length() > 0) {
     WiFi.mode(WIFI_STA);
     WiFi.begin(ssid.c_str(), pass.c_str());
-    currentOledMode = OLED_MODE_CONNECTING;
-    unsigned long start = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - start < 15000) {
+    uiMode = UI_HANDSHAKE;
+    unsigned long s0 = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - s0 < 15000) {
       delay(200);
-      updateOledAnimation();
+      updateOled();
     }
   }
 
   if (WiFi.status() != WL_CONNECTED) {
     WiFi.mode(WIFI_AP);
-    WiFi.softAP("ElectroPair_Karvi_AI");
-    currentOledMode = OLED_MODE_AP;
+    WiFi.softAP("Setup_Gemini_AI");
+    uiMode = UI_AP;
   } else {
-    currentOledMode = OLED_MODE_STANDBY;
-    webSocket.onEvent(onWsEvent);
-    webSocket.setReconnectInterval(60000);
+    doHandshake();
+    lastHsMs = millis();
   }
 
   server.on("/", HTTP_GET, []() {
     server.send(200, "text/html",
       "<!doctype html><html><meta name='viewport' content='width=device-width,initial-scale=1'>"
-      "<body><h3>Karvi AI Wi-Fi Setup</h3>"
-      "<form action='/save'>SSID:<br><input name='s'><br><br>"
-      "PASS:<br><input name='p' type='password'><br><br>"
+      "<body><h3>Gemini + TTS Setup</h3><form action='/save'>"
+      "SSID:<br><input name='s'><br><br>PASS:<br><input name='p' type='password'><br><br>"
       "<button type='submit'>Save & Reboot</button></form>"
       "<br><a href='/reset_wifi'>Reset Wi-Fi</a></body></html>");
   });
@@ -342,7 +401,7 @@ void setup() {
   server.on("/reset_wifi", HTTP_GET, []() {
     prefs.remove("ssid");
     prefs.remove("pass");
-    server.send(200, "text/plain", "Wi-Fi cleared! Rebooting...");
+    server.send(200, "text/plain", "Cleared! Rebooting...");
     delay(400);
     ESP.restart();
   });
@@ -351,49 +410,19 @@ void setup() {
 
 void loop() {
   server.handleClient();
-  updateOledAnimation();
-
-  // GPIO 18: Strictly ON only when server sends {"led":"ON"}
-  digitalWrite(PIN_LED_STATUS, led18CommandOn ? HIGH : LOW);
+  updateOled();
 
   if (WiFi.status() == WL_CONNECTED) {
-    // GPIO 2: Blue LED blinks every 2 seconds while Wi-Fi connected
     digitalWrite(PIN_LED_BLUE, (millis() % 2000) < 150 ? HIGH : LOW);
-
-    if (wsRetryPaused && millis() >= wsCooldownUntil) {
-      wsRetryPaused = false;
-      wsShortFailCount = 0;
+    if (!handshakeOk && (millis() - lastHsMs > HANDSHAKE_RETRY_MS)) {
+      lastHsMs = millis();
+      doHandshake();
     }
-
-    if (!wsRetryPaused && !wsStarted && millis() >= wsCooldownUntil && (millis() - lastWsAttempt > 3000)) {
-      lastWsAttempt = millis();
-      wsStarted = true;
-      currentOledMode = OLED_MODE_CONNECTING;
-      if (USE_WSS) {
-        webSocket.beginSSL(SERVER_HOST, SERVER_PORT, SERVER_PATH);
-      } else {
-        webSocket.begin(SERVER_HOST, SERVER_PORT, SERVER_PATH);
-      }
-    }
-
-    if (wsStarted || isServerConnected) {
-      webSocket.loop();
-    }
-
-    bool canSendMic = isServerConnected && isMicEnabled && !isAudioPlaying && (millis() - lastAudioTime > 600);
-    if (canSendMic) {
-      int16_t buf[MIC_BUF_SAMPLES];
-      size_t bytesRead = 0;
-      i2s_read(I2S_NUM_0, buf, sizeof(buf), &bytesRead, pdMS_TO_TICKS(10));
-      if (bytesRead > 0) {
-        webSocket.sendBIN((uint8_t*)buf, bytesRead);
-      }
+    if (digitalRead(PIN_BTN_PTT) == LOW) {
+      runTurn();
     }
   } else {
     digitalWrite(PIN_LED_BLUE, LOW);
-    wsStarted = false;
-    isServerConnected = false;
-    led18CommandOn = false;
-    digitalWrite(PIN_LED_STATUS, LOW);
+    handshakeOk = false;
   }
 }

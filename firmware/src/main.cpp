@@ -26,10 +26,10 @@ const int PIN_LED_STATUS = 18; // Strictly controlled by server {"led":"ON"/"OFF
 const int PIN_LED_BLUE   = 2;  // Wi-Fi connected 2s heartbeat blink
 
 // --- SERVER CONFIG (Update with your always-on WS/WSS endpoint) ---
-const char* SERVER_HOST = "YOUR_ALWAYS_ON_WS_HOST";
-const uint16_t SERVER_PORT = 8765;
-const char* SERVER_PATH = "/ws";
-const bool USE_WSS = false;
+const char* SERVER_HOST = "raj-gemini-tts-ai-voice-assistant.onrender.com";
+​const uint16_t SERVER_PORT = 443;
+​const char* SERVER_PATH = "/ws";
+​const bool USE_WSS = true; 
 
 #define SAMPLE_RATE 24000
 #define MIC_BUF_SAMPLES 512

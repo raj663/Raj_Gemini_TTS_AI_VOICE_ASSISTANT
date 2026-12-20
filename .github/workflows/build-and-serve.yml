@@ -31,11 +31,32 @@ jobs:
           cp .pio/build/esp32dev/firmware.bin bundle/
           cp .pio/build/esp32dev/bootloader.bin bundle/
           cp .pio/build/esp32dev/partitions.bin bundle/
-          python -m esptool --chip esp32 merge_bin -o bundle/factory.bin \
-            --flash_mode dio --flash_size 4MB \
-            0x1000 .pio/build/esp32dev/bootloader.bin \
-            0x8000 .pio/build/esp32dev/partitions.bin \
-            0x10000 .pio/build/esp32dev/firmware.bin
+          BOOT_APP0=$(find "$HOME/.platformio/packages" -name "boot_app0.bin" 2>/dev/null | head -n 1)
+          if [ -n "$BOOT_APP0" ]; then
+            cp "$BOOT_APP0" bundle/boot_app0.bin
+          fi
+          ESPTTOOL_PY=$(find "$HOME/.platformio/packages/tool-esptoolpy" -name "esptool.py" 2>/dev/null | head -n 1)
+          if [ -z "$ESPTTOOL_PY" ]; then
+            python -m pip install --quiet esptool
+            MERGE_CMD="python -m esptool"
+          else
+            MERGE_CMD="python $ESPTTOOL_PY"
+          fi
+          if [ -n "$BOOT_APP0" ]; then
+            $MERGE_CMD --chip esp32 merge_bin -o bundle/factory.bin \
+              --flash_mode dio --flash_size 4MB \
+              0x1000 .pio/build/esp32dev/bootloader.bin \
+              0x8000 .pio/build/esp32dev/partitions.bin \
+              0xe000 "$BOOT_APP0" \
+              0x10000 .pio/build/esp32dev/firmware.bin
+          else
+            $MERGE_CMD --chip esp32 merge_bin -o bundle/factory.bin \
+              --flash_mode dio --flash_size 4MB \
+              0x1000 .pio/build/esp32dev/bootloader.bin \
+              0x8000 .pio/build/esp32dev/partitions.bin \
+              0x10000 .pio/build/esp32dev/firmware.bin
+          fi
+          
 
       - name: Upload ESP32 flash bundle artifact
         uses: actions/upload-artifact@v4
